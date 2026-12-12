@@ -1,0 +1,181 @@
+---
+title: "meddra.read: Load MedDRA into R"
+author:
+  - name: Bill Denney
+description: "{meddra.read} 0.1.0 is on CRAN: point it at your licensed MedDRA release and get the full SOC-to-LLT hierarchy, and your SMQs, back as tidy data frames."
+# Set the date below to the day you plan to publish; it is not updated automatically.
+date: "2026-12-12"
+# Please do not use any non-default categories.
+# You can find the default categories in the repository README.md
+categories: [SDTM, ADaM, Community]
+# Feel free to change the image
+image: "meddra.read.png"
+
+---
+
+<!--------------- typical setup ----------------->
+
+```{r setup, include=FALSE}
+long_slug <- "2026-12-12-meddra-read-load-me"
+```
+
+<!--------------- post begins here ----------------->
+
+Every adverse event in a clinical study ends up coded to MedDRA.
+The coding usually happens upstream, but sooner or later someone downstream needs the dictionary itself:
+to add the High Level Term to an ADAE, to check which System Organ Class a Preferred Term rolls up to, or to flag every event that falls into a Standardised MedDRA Query (SMQ).
+
+The MedDRA distribution arrives as a folder of `$`-delimited ASCII files, one per table, with a few decades of format history baked in.
+[{meddra.read}](https://humanpred.github.io/meddra.read/) reads that folder so you don't have to.
+It first reached CRAN in March 2025 (yes, this announcement is a little late), it is now part of the pharmaverse, and version 0.1.0 adds primary System Organ Class flags and SMQ expansion.
+
+```{r install, eval=FALSE}
+install.packages("meddra.read")
+```
+
+## First, a word about licensing
+
+MedDRA is licensed by the [MedDRA MSSO](https://www.meddra.org/), and the dictionary cannot be redistributed.
+So {meddra.read} ships no MedDRA data and never downloads any: you point it at the release you already have under your organization's license.
+
+For trying things out, the package bundles a tiny, clearly fictional dictionary (every term starts with "Example") with the same file layout as a real release.
+That is what this post uses.
+
+## Reading the files
+
+A MedDRA release has a `MedAscii/` folder (the dictionary) and a `SeqAscii/` folder (the change-tracking version of the same files).
+Give `read_meddra()` the folder that contains both, and it returns a named list of data frames, one per file:
+
+```{r read, message=FALSE}
+library(meddra.read)
+
+meddra_dir <- system.file("example_meddra", package = "meddra.read")
+meddra_raw <- read_meddra(meddra_dir)
+names(meddra_raw)
+```
+
+Each element mirrors its source file, with the column names from the MedDRA distribution file format document:
+
+```{r llt}
+meddra_raw$llt.asc
+```
+
+The parsing handles the quirks you would otherwise discover one at a time:
+the empty legacy cross-coding columns (WHO-ART, COSTART, ICD-9 and friends) are dropped,
+placeholder columns are dropped, file names are matched without regard to case (older releases used mixed case),
+and either the `SeqAscii/` or `MedSeq/` folder name is accepted.
+
+## The flat hierarchy
+
+The structure goes SOC → HLGT → HLT → PT → LLT, spread over five term files and three linking files.
+`join_meddra()` does the joins for you and returns one row per LLT and SOC path:
+
+```{r join}
+meddra <- join_meddra(meddra_raw)
+meddra
+```
+
+Every row carries its full path up the hierarchy, so filtering at any level is a one-liner.
+For example, every LLT under a Preferred Term, including the non-current ones (`llt_currency == "N"`):
+
+```{r llts-for-pt}
+subset(
+  meddra,
+  pt_name == "Example Headache",
+  select = c(llt_code, llt_name, llt_currency)
+)
+```
+
+A Preferred Term can belong to more than one SOC, so in a real release an LLT can appear on several rows.
+The `primary_soc_fg` column marks the primary SOC path for each Preferred Term, which is the one that adverse event reporting uses.
+
+## Putting it next to adverse events
+
+The place this earns its keep is alongside AE data.
+Here is a toy AE dataset holding only the reported term and its LLT code, which is often all that comes back from coding:
+
+```{r ae}
+ae <- data.frame(
+  USUBJID = c("01-001", "01-002", "01-003"),
+  AETERM = c("headache", "pain in my head", "heart racing"),
+  AELLTCD = c(10001111L, 10001112L, 10002111L)
+)
+```
+
+Keep the primary SOC path, join, and rename to the SDTM AE variable names:
+
+```{r ae-join, message=FALSE}
+library(dplyr)
+
+meddra_primary <- filter(meddra, primary_soc_fg == "Y")
+
+ae_coded <-
+  ae |>
+  left_join(meddra_primary, by = c("AELLTCD" = "llt_code")) |>
+  transmute(
+    USUBJID,
+    AETERM,
+    AELLT = llt_name,
+    AELLTCD,
+    AEDECOD = pt_name,
+    AEPTCD = pt_code,
+    AEHLT = hlt_name,
+    AEHLGT = hlgt_name,
+    AEBODSYS = soc_name,
+    AEBDSYCD = soc_code
+  )
+ae_coded
+```
+
+Note that "pain in my head" was coded to a non-current LLT, but it still rolls up to the current Preferred Term "Example Headache".
+That is how MedDRA is meant to work, and it is why you join on the LLT code rather than the name.
+
+## Flagging SMQs
+
+SMQs are curated groups of terms for safety questions such as "is this event a possible hepatic disorder?".
+They are defined mostly at the Preferred Term level, can nest other SMQs inside them, and each term is either broad or narrow scope.
+Adverse events, on the other hand, are coded at the LLT level.
+
+`join_smq()` bridges that gap: it resolves nested SMQs, expands each Preferred Term down to all of its LLTs, and attaches the full hierarchy, giving one row per SMQ and LLT:
+
+```{r smq}
+smq <- join_smq(meddra_raw)
+smq[, c("smq_name", "term_scope", "pt_name", "llt_code", "llt_name")]
+```
+
+From there, an SMQ flag in ADAE style is one more join:
+
+```{r smq-flag}
+headache_smq <-
+  smq |>
+  filter(smq_name == "Example Headache SMQ", primary_soc_fg == "Y") |>
+  select(llt_code, smq_name, term_scope)
+
+ae_coded |>
+  left_join(headache_smq, by = c("AELLTCD" = "llt_code")) |>
+  transmute(
+    USUBJID,
+    AEDECOD,
+    SMQ01NAM = smq_name,
+    SMQ01SC = if_else(term_scope == 1, "BROAD", "NARROW")
+  )
+```
+
+Both headache events land in the SMQ, including the one coded to the non-current LLT, and the palpitations event does not.
+
+## Try it out
+
+If you already have a MedDRA release on disk, `read_meddra("path/to/release")` followed by `join_meddra()` or `join_smq()` is all it takes.
+Bugs, odd files from older MedDRA versions, and feature requests are welcome on [GitHub](https://github.com/humanpred/meddra.read/issues), and the [package website](https://humanpred.github.io/meddra.read/) has the full documentation.
+
+<!--------------- appendices go here ----------------->
+
+```{r, echo=FALSE}
+source("appendix.R")
+insert_appendix(
+  repo_spec = "pharmaverse/blog",
+  name = long_slug,
+  # file_name should be the name of your file
+  file_name = list.files() %>% stringr::str_subset(".qmd") %>% first()
+)
+```
