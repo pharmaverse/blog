@@ -111,7 +111,6 @@ install.packages(
     "metatools",
     "xportr",
     "pharmaverseadam",
-    "link",
     "sessioninfo",
     "rtables",
     "teal",
