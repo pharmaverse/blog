@@ -58,9 +58,12 @@ jobs:
         uses: lycheeverse/lychee-action@v2
         with:
           # 429 (Too Many Requests) means the link exists but the site throttles us.
+          # github.com also returns transient 503s when many links are checked at
+          # once, so 503 is accepted and concurrency is lowered.
           args: >-
             --verbose --no-progress
-            --accept '100..=103,200..=299,429'
+            --accept '100..=103,200..=299,429,503'
+            --max-concurrency 16
             ${{ steps.prep.outputs.args }}
           fail: true
           failIfEmpty: false
